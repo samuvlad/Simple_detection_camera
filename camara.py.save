@@ -1,0 +1,165 @@
+import cv2
+import time
+import os
+from datetime import datetime
+import threading
+import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json # ¡Nueva importación necesaria!
+
+# Asume que config.py define estas
+from config import MEGA_EMAIL, MEGA_PASSWORD, RTSP_STREAM
+
+# ===========================
+# Configuración
+# ===========================
+DURATION = 10  # Duración de la grabación en segundos
+RELOJ_REGION = (0, 0, 605, 50)  # Región a ignorar
+UMBRAL_DETECCION = 5000
+REDUCCION_RESOLUCION = 0.5  # Factor de reducción para la resolución (50%)
+MAX_HILOS = 3
+SESSION_FILE = "mega_session.json" # Definición de la ruta del archivo de sesión
+
+executor = ThreadPoolExecutor(max_workers=MAX_HILOS)
+m = None # Inicializamos 'm' a None para el alcance global
+
+# ===========================
+# Función principal
+# ===========================
+def detectar_movimiento_y_grabar():
+
+
+    cap = cv2.VideoCapture(RTSP_STREAM)
+    if not cap.isOpened():
+        print("Error al abrir el flujo RTSP.")
+        return
+
+    ret, frame1_original = cap.read()
+    ret, frame2_original = cap.read()
+    if not ret:
+        print("No se pudo leer el flujo RTSP.")
+        cap.release()
+        return
+
+    frame1 = cv2.resize(frame1_original, None, fx=REDUCCION_RESOLUCION, fy=REDUCCION_RESOLUCION)
+    frame2 = cv2.resize(frame2_original, None, fx=REDUCCION_RESOLUCION, fy=REDUCCION_RESOLUCION)
+
+    movimiento_detectado = False
+    inicio_grabacion = None
+    out = None
+    frame_counter = 0
+
+    print("Monitoreando el flujo en busca de movimiento...")
+    futures = []
+
+    while cap.isOpened():
+        frame_counter += 1
+
+        # Eliminar tareas completadas
+        futures = [f for f in futures if not f.done()]
+
+        # Detección cada 10 fotogramas
+        if frame_counter % 10 == 0:
+            diff = cv2.absdiff(frame1, frame2)
+            gray = cv2.cvtColor(diff, cv2.COLOR_BGR2GRAY)
+            gray = cv2.GaussianBlur(gray, (5, 5), 0)
+
+            x, y, w, h = [int(v * REDUCCION_RESOLUCION) for v in RELOJ_REGION]
+            mask = gray.copy()
+            mask[y:y+h, x:x+w] = 0
+
+            gray = cv2.bitwise_and(gray, gray, mask=mask)
+            _, thresh = cv2.threshold(gray, 25, 255, cv2.THRESH_BINARY)
+            dilated = cv2.dilate(thresh, None, iterations=3)
+
+            contours, _ = cv2.findContours(dilated, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+            for contour in contours:
+                if cv2.contourArea(contour) < UMBRAL_DETECCION:
+                    continue
+                if not movimiento_detectado:
+                    movimiento_detectado = True
+                    inicio_grabacion = time.time()
+                    timestamp = datetime.now().strftime("%Y-%m-%d_%H:%M:%S")
+                    output_video = f"g_{timestamp}.mp4"
+
+                    print(f"Movimiento detectado, comenzando grabación: {output_video}")
+                    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                    out = cv2.VideoWriter(output_video, fourcc, 20.0, (frame1_original.shape[1], frame1_original.shape[0]))
+                else:
+                    inicio_grabacion = time.time()
+
+        if movimiento_detectado:
+            out.write(frame1_original)
+            if time.time() - inicio_grabacion > DURATION:
+                out.release()
+                print("Grabación completada.")
+                if len(futures) < MAX_HILOS:
+                    future = executor.submit(comprimir_y_subir_archivo, output_video)
+                    futures.append(future)
+
+                movimiento_detectado = False
+                inicio_grabacion = None
+
+        frame1_original = frame2_original
+        ret, frame2_original = cap.read()
+        if not ret:
+            break
+
+        frame1 = cv2.resize(frame1_original, None, fx=REDUCCION_RESOLUCION, fy=REDUCCION_RESOLUCION)
+        frame2 = cv2.resize(frame2_original, None, fx=REDUCCION_RESOLUCION, fy=REDUCCION_RESOLUCION)
+
+    cap.release()
+    if out:
+        out.release()
+
+    # Esperar a que terminen todas las tareas
+    for future in as_completed(futures):
+        future.result()
+
+
+# ===========================
+# Funciones auxiliares
+# ===========================
+def comprimir_video(file_path):
+    compressed_file = f"c_{file_path}"
+    try:
+        print(f"Comenzando la compresión de {file_path}...")
+        with open(os.devnull, 'w') as devnull:
+            subprocess.run(["ffmpeg", "-i", file_path, "-vcodec", "libx264", "-crf", "28", compressed_file],
+                           stdout=devnull, stderr=devnull, check=True)
+        print(f"Video comprimido con éxito: {compressed_file}")
+        remove_local_file(file_path)
+        return compressed_file
+    except subprocess.CalledProcessError as e:
+        print(f"Error al comprimir el video: {e}")
+        return None
+
+
+def remove_local_file(file_path):
+    if os.path.exists(file_path):
+        os.remove(file_path)
+        print(f"Archivo local {file_path} eliminado.")
+    else:
+        print(f"El archivo {file_path} no existe localmente.")
+
+
+def comprimir_y_subir_archivo(file_path):
+    compressed_file = comprimir_video(file_path)
+    if compressed_file:
+        try:
+            # Subir a carpeta "Videos" (la crea si no existe)
+            folder = m.find('Videos')
+            if not folder:
+                folder = m.create_folder('Videos')
+            m.upload_file(compressed_file, dest_node=folder)
+            print(f"Archivo comprimido {compressed_file} subido exitosamente a MEGA.")
+            remove_local_file(compressed_file)
+        except Exception as e:
+            print(f"Error al subir o eliminar el archivo: {e}")
+
+
+# ===========================
+# Programa principal
+# ===========================
+if __name__ == "__main__":
+    detectar_movimiento_y_grabar()

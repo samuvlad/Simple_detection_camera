@@ -1,0 +1,5 @@
+
+/venv/
+/videos/
+config.py
+__pycache__
